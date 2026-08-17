@@ -36,10 +36,36 @@ const int _WM_DESTROY = 0x0002;
 const int _WM_SIZE = 0x0005;
 const int _WM_ACTIVATE = 0x0006;
 const int _WM_CLOSE = 0x0010;
+const int _WM_GETMINMAXINFO = 0x0024;
+const int _WM_NCCALCSIZE = 0x0083;
+const int _WM_NCHITTEST = 0x0084;
 
+const int _GWL_STYLE = -16;
+
+const int _HTCLIENT = 1;
+const int _HTLEFT = 10;
+const int _HTRIGHT = 11;
+const int _HTTOP = 12;
+const int _HTTOPLEFT = 13;
+const int _HTTOPRIGHT = 14;
+const int _HTBOTTOM = 15;
+const int _HTBOTTOMLEFT = 16;
+const int _HTBOTTOMRIGHT = 17;
+
+const int _SW_HIDE = 0;
 const int _SW_RESTORE = 9;
 const int _SW_MAXIMIZE = 3;
 const int _SW_MINIMIZE = 6;
+const int _SWP_NOSIZE = 0x0001;
+const int _SWP_NOMOVE = 0x0002;
+const int _SWP_NOZORDER = 0x0004;
+const int _SWP_FRAMECHANGED = 0x0020;
+const int _SWP_NOOWNERZORDER = 0x0200;
+const int _WS_CAPTION = 0x00C00000;
+const int _WS_BORDER = 0x00800000;
+const int _WS_DLGFRAME = 0x00400000;
+const int _kCustomFrameResizeBorderLogicalPixels = 8;
+const int _kDpiBaseline = 96;
 
 const String _kWindowingDisabledErrorMessage = '''
 Windowing APIs are not enabled.
@@ -296,8 +322,6 @@ class RegularWindowControllerWin32 extends RegularWindowController {
       throw UnsupportedError(_kWindowingDisabledErrorMessage);
     }
 
-    _handler = _RegularWindowMesageHandler(controller: this);
-    owner._addMessageHandler(_handler);
     final int viewId = _Win32PlatformInterface.createRegularWindow(
       _owner.allocator,
       WidgetsBinding.instance.platformDispatcher.engineId!,
@@ -309,16 +333,30 @@ class RegularWindowControllerWin32 extends RegularWindowController {
       throw Exception('Windows failed to create a regular window with a valid view id.');
     }
 
+    final HWND windowHandle = _Win32PlatformInterface.getWindowHandle(
+      WidgetsBinding.instance.platformDispatcher.engineId!,
+      viewId,
+    );
+    if ((title ?? '').isEmpty && windowHandle != ffi.nullptr) {
+      _customFrame = true;
+      _Win32PlatformInterface.configureCustomFrame(windowHandle);
+      _Win32PlatformInterface.showWindow(windowHandle, _SW_HIDE);
+    }
+
     final FlutterView flutterView = WidgetsBinding.instance.platformDispatcher.views.firstWhere(
       (FlutterView view) => view.viewId == viewId,
     );
     rootView = flutterView;
+    _handler = _RegularWindowMesageHandler(controller: this);
+    owner._addMessageHandler(_handler);
   }
 
   final WindowingOwnerWin32 _owner;
   final RegularWindowControllerDelegate _delegate;
   late final _RegularWindowMesageHandler _handler;
   bool _destroyed = false;
+  bool _customFrame = false;
+  Size? _minimumTrackSizeOverride;
 
   @override
   @internal
@@ -427,6 +465,20 @@ class RegularWindowControllerWin32 extends RegularWindowController {
     );
   }
 
+  /// Enables a custom client-area frame while preserving native resize hit tests.
+  @internal
+  void setCustomFrame(bool enabled) {
+    _ensureNotDestroyed();
+    _customFrame = enabled;
+  }
+
+  /// Overrides the native minimum track size for custom-framed windows.
+  @internal
+  void setMinimumTrackSizeOverride(Size? size) {
+    _ensureNotDestroyed();
+    _minimumTrackSizeOverride = size;
+  }
+
   /// Returns HWND pointer to the top level window.
   @internal
   HWND getWindowHandle() {
@@ -463,6 +515,19 @@ class RegularWindowControllerWin32 extends RegularWindowController {
       return null;
     }
 
+    if (message == _WM_GETMINMAXINFO && _minimumTrackSizeOverride != null) {
+      return _handleMinimumTrackSizeOverride(windowHandle, lParam);
+    }
+
+    if (_customFrame) {
+      if (message == _WM_NCCALCSIZE) {
+        return 0;
+      }
+      if (message == _WM_NCHITTEST) {
+        return _customFrameHitTest(windowHandle, lParam);
+      }
+    }
+
     if (message == _WM_CLOSE) {
       _delegate.onWindowCloseRequested(this);
       return 0;
@@ -475,6 +540,73 @@ class RegularWindowControllerWin32 extends RegularWindowController {
       notifyListeners();
     }
     return null;
+  }
+
+  int _handleMinimumTrackSizeOverride(HWND windowHandle, int lParam) {
+    final Size size = _minimumTrackSizeOverride!;
+    final double dpiScale = _Win32PlatformInterface.getDpiForWindow(windowHandle) / _kDpiBaseline;
+    final ffi.Pointer<_MinMaxInfo> info = ffi.Pointer<ffi.Void>.fromAddress(
+      lParam,
+    ).cast<_MinMaxInfo>();
+    info.ref.ptMinTrackSize.x = (size.width * dpiScale).round();
+    info.ref.ptMinTrackSize.y = (size.height * dpiScale).round();
+    return 0;
+  }
+
+  int _customFrameHitTest(HWND windowHandle, int lParam) {
+    if (isMaximized || isFullscreen) {
+      return _HTCLIENT;
+    }
+
+    final _WindowRectData rect = _Win32PlatformInterface.getWindowRect(
+      _owner.allocator,
+      windowHandle,
+    );
+    final double dpiScale = _Win32PlatformInterface.getDpiForWindow(windowHandle) / _kDpiBaseline;
+    final int border = (_kCustomFrameResizeBorderLogicalPixels * dpiScale).round().clamp(1, 32);
+    final int x = _signedLowWord(lParam);
+    final int y = _signedHighWord(lParam);
+
+    final bool left = x >= rect.left && x < rect.left + border;
+    final bool right = x < rect.right && x >= rect.right - border;
+    final bool top = y >= rect.top && y < rect.top + border;
+    final bool bottom = y < rect.bottom && y >= rect.bottom - border;
+
+    if (top && left) {
+      return _HTTOPLEFT;
+    }
+    if (top && right) {
+      return _HTTOPRIGHT;
+    }
+    if (bottom && left) {
+      return _HTBOTTOMLEFT;
+    }
+    if (bottom && right) {
+      return _HTBOTTOMRIGHT;
+    }
+    if (left) {
+      return _HTLEFT;
+    }
+    if (right) {
+      return _HTRIGHT;
+    }
+    if (top) {
+      return _HTTOP;
+    }
+    if (bottom) {
+      return _HTBOTTOM;
+    }
+    return _HTCLIENT;
+  }
+
+  int _signedLowWord(int value) {
+    final int word = value & 0xFFFF;
+    return word >= 0x8000 ? word - 0x10000 : word;
+  }
+
+  int _signedHighWord(int value) {
+    final int word = (value >> 16) & 0xFFFF;
+    return word >= 0x8000 ? word - 0x10000 : word;
   }
 }
 
@@ -529,8 +661,6 @@ class DialogWindowControllerWin32 extends DialogWindowController {
       throw UnsupportedError(_kWindowingDisabledErrorMessage);
     }
 
-    _handler = _DialogWindowMesageHandler(controller: this);
-    owner._addMessageHandler(_handler);
     final int viewId = _Win32PlatformInterface.createDialogWindow(
       _owner.allocator,
       WidgetsBinding.instance.platformDispatcher.engineId!,
@@ -552,6 +682,8 @@ class DialogWindowControllerWin32 extends DialogWindowController {
       (FlutterView view) => view.viewId == viewId,
     );
     rootView = flutterView;
+    _handler = _DialogWindowMesageHandler(controller: this);
+    owner._addMessageHandler(_handler);
   }
 
   final WindowingOwnerWin32 _owner;
@@ -782,10 +914,67 @@ class _Win32PlatformInterface {
   @ffi.Native<ffi.Void Function(HWND)>(symbol: 'DestroyWindow')
   external static void destroyWindow(HWND windowHandle);
 
+  static void configureCustomFrame(HWND windowHandle) {
+    final int style = _getWindowLongPtr(windowHandle, _GWL_STYLE);
+    final int nextStyle = style & ~(_WS_CAPTION | _WS_BORDER | _WS_DLGFRAME);
+    if (style != nextStyle) {
+      _setWindowLongPtr(windowHandle, _GWL_STYLE, nextStyle);
+    }
+    _setWindowPos(
+      windowHandle,
+      ffi.nullptr,
+      0,
+      0,
+      0,
+      0,
+      _SWP_NOSIZE | _SWP_NOMOVE | _SWP_NOZORDER | _SWP_NOOWNERZORDER | _SWP_FRAMECHANGED,
+    );
+  }
+
+  @ffi.Native<ffi.IntPtr Function(HWND, ffi.Int32)>(symbol: 'GetWindowLongPtrW')
+  external static int _getWindowLongPtr(HWND windowHandle, int index);
+
+  @ffi.Native<ffi.IntPtr Function(HWND, ffi.Int32, ffi.IntPtr)>(symbol: 'SetWindowLongPtrW')
+  external static int _setWindowLongPtr(HWND windowHandle, int index, int value);
+
+  @ffi.Native<
+    ffi.Int32 Function(HWND, HWND, ffi.Int32, ffi.Int32, ffi.Int32, ffi.Int32, ffi.Uint32)
+  >(symbol: 'SetWindowPos')
+  external static int _setWindowPos(
+    HWND windowHandle,
+    HWND insertAfter,
+    int x,
+    int y,
+    int width,
+    int height,
+    int flags,
+  );
+
   @ffi.Native<_ActualContentSize Function(HWND)>(
     symbol: 'InternalFlutterWindows_WindowManager_GetWindowContentSize',
   )
   external static _ActualContentSize getWindowContentSize(HWND windowHandle);
+
+  static _WindowRectData getWindowRect(ffi.Allocator allocator, HWND windowHandle) {
+    final ffi.Pointer<_WindowRect> rect = allocator<_WindowRect>();
+    try {
+      _getWindowRect(windowHandle, rect);
+      return _WindowRectData(
+        left: rect.ref.left,
+        top: rect.ref.top,
+        right: rect.ref.right,
+        bottom: rect.ref.bottom,
+      );
+    } finally {
+      allocator.free(rect);
+    }
+  }
+
+  @ffi.Native<ffi.Int32 Function(HWND, ffi.Pointer<_WindowRect>)>(symbol: 'GetWindowRect')
+  external static int _getWindowRect(HWND windowHandle, ffi.Pointer<_WindowRect> rect);
+
+  @ffi.Native<ffi.Uint32 Function(HWND)>(symbol: 'GetDpiForWindow')
+  external static int getDpiForWindow(HWND windowHandle);
 
   static void setWindowTitle(ffi.Allocator allocator, HWND windowHandle, String title) {
     final ffi.Pointer<_Utf16> titlePointer = title.toNativeUtf16(allocator: allocator);
@@ -1005,6 +1194,53 @@ final class _ActualContentSize extends ffi.Struct {
 
   @ffi.Double()
   external double height;
+}
+
+/// Holds a Win32 RECT.
+final class _WindowRect extends ffi.Struct {
+  @ffi.Int32()
+  external int left;
+
+  @ffi.Int32()
+  external int top;
+
+  @ffi.Int32()
+  external int right;
+
+  @ffi.Int32()
+  external int bottom;
+}
+
+final class _WindowRectData {
+  const _WindowRectData({
+    required this.left,
+    required this.top,
+    required this.right,
+    required this.bottom,
+  });
+
+  final int left;
+  final int top;
+  final int right;
+  final int bottom;
+}
+
+/// Holds a Win32 POINT.
+final class _Point extends ffi.Struct {
+  @ffi.Int32()
+  external int x;
+
+  @ffi.Int32()
+  external int y;
+}
+
+/// Holds a Win32 MINMAXINFO.
+final class _MinMaxInfo extends ffi.Struct {
+  external _Point ptReserved;
+  external _Point ptMaxSize;
+  external _Point ptMaxPosition;
+  external _Point ptMinTrackSize;
+  external _Point ptMaxTrackSize;
 }
 
 /// Payload for the [_Win32PlatformInterface.setFullscreen] request.
